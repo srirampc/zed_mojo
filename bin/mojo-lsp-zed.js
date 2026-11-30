@@ -2,7 +2,10 @@
 
 const { spawn } = require("node:child_process");
 
-let buffer = Buffer.alloc(0);
+const OUTDATED_REQUEST_ERROR = -32801;
+const REQUEST_CANCELLED_ERROR = -32800;
+const MAX_COMPLETION_RETRIES = 6;
+const COMPLETION_RETRY_DELAY_MS = 200;
 
 function main() {
   const serverPath = process.argv[2] || "mojo-lsp-server";
@@ -16,10 +19,99 @@ function main() {
     },
   });
 
-  process.stdin.pipe(child.stdin);
   child.stderr.pipe(process.stderr);
 
+  const pendingCompletions = new Map();
+  const activeProgress = new Set();
+  let lastDidChangeAt = 0;
+  let clientBuffer = Buffer.alloc(0);
+  let serverBuffer = Buffer.alloc(0);
+
+  function sendToServer(body) {
+    if (!child.stdin.destroyed && child.stdin.writable) {
+      child.stdin.write(frameMessage(body));
+    }
+  }
+
+  function sendToClient(body) {
+    process.stdout.write(frameMessage(body));
+  }
+
+  function clearPending(id) {
+    const entry = pendingCompletions.get(id);
+    if (!entry) {
+      return null;
+    }
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingCompletions.delete(id);
+    return entry;
+  }
+
+  function retryCompletion(id) {
+    const entry = pendingCompletions.get(id);
+    if (!entry) {
+      return;
+    }
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.retries += 1;
+    sendToServer(entry.body);
+  }
+
+  function flushReadyRetries() {
+    for (const [id, entry] of pendingCompletions) {
+      if (entry.timer) {
+        retryCompletion(id);
+      }
+    }
+  }
+
+  process.stdin.on("data", (chunk) => {
+    clientBuffer = Buffer.concat([clientBuffer, chunk]);
+    clientBuffer = drainMessages(clientBuffer, (body) => {
+      const message = tryParseJson(body);
+      if (message?.method === "textDocument/didChange") {
+        lastDidChangeAt = Date.now();
+      } else if (message?.method === "textDocument/completion" && message.id !== undefined) {
+        clearPending(message.id);
+        pendingCompletions.set(message.id, {
+          body,
+          retries: 0,
+          timer: null,
+        });
+      } else if (message?.method === "$/cancelRequest" && message.params?.id !== undefined) {
+        const cancelled = clearPending(message.params.id);
+        if (cancelled && cancelled.timer) {
+          sendToClient(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.params.id,
+              error: { code: REQUEST_CANCELLED_ERROR, message: "Request cancelled" },
+            }),
+          );
+          return;
+        }
+      }
+      sendToServer(body);
+    });
+  });
+
+  process.stdin.on("end", () => {
+    for (const id of [...pendingCompletions.keys()]) {
+      clearPending(id);
+    }
+    child.stdin.end();
+  });
+
   child.on("exit", (code, signal) => {
+    for (const id of [...pendingCompletions.keys()]) {
+      clearPending(id);
+    }
     if (signal) {
       process.kill(process.pid, signal);
     } else {
@@ -28,44 +120,90 @@ function main() {
   });
 
   child.stdout.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    flushMessages();
+    serverBuffer = Buffer.concat([serverBuffer, chunk]);
+    serverBuffer = drainMessages(serverBuffer, (body) => {
+      const message = tryParseJson(body);
+      if (message?.method === "$/progress" && message.params?.token !== undefined) {
+        const kind = message.params?.value?.kind;
+        if (kind === "begin") {
+          activeProgress.add(message.params.token);
+        } else if (kind === "end") {
+          activeProgress.delete(message.params.token);
+        }
+      }
+
+      if (message && message.id !== undefined && pendingCompletions.has(message.id)) {
+        const entry = pendingCompletions.get(message.id);
+        const isOutdated = message.error?.code === OUTDATED_REQUEST_ERROR;
+        const isEmptyDuringParse =
+          Array.isArray(message.result?.items) &&
+          message.result.items.length === 0 &&
+          (activeProgress.size > 0 || Date.now() - lastDidChangeAt < 1200);
+
+        if ((isOutdated || isEmptyDuringParse) && entry.retries < MAX_COMPLETION_RETRIES) {
+          entry.timer = setTimeout(() => {
+            retryCompletion(message.id);
+          }, COMPLETION_RETRY_DELAY_MS);
+          return;
+        }
+        clearPending(message.id);
+        if (Array.isArray(message.result?.items) && message.result.items.length === 0) {
+          message.result.isIncomplete = true;
+          sendToClient(JSON.stringify(message));
+          return;
+        }
+      }
+
+      if (
+        message?.method === "$/progress" &&
+        message.params?.value?.kind === "end"
+      ) {
+        flushReadyRetries();
+      }
+
+      sendToClient(rewriteMessage(body));
+    });
   });
 }
 
-function flushMessages() {
+function drainMessages(buffer, onMessage) {
   while (true) {
     const headerEnd = buffer.indexOf("\r\n\r\n");
     if (headerEnd === -1) {
-      return;
+      return buffer;
     }
 
     const header = buffer.subarray(0, headerEnd).toString("ascii");
     const match = /^Content-Length:\s*(\d+)/im.exec(header);
     if (!match) {
       process.stdout.write(buffer);
-      buffer = Buffer.alloc(0);
-      return;
+      return Buffer.alloc(0);
     }
 
     const bodyLength = Number(match[1]);
     const messageStart = headerEnd + 4;
     const messageEnd = messageStart + bodyLength;
     if (buffer.length < messageEnd) {
-      return;
+      return buffer;
     }
 
     const body = buffer.subarray(messageStart, messageEnd).toString("utf8");
     buffer = buffer.subarray(messageEnd);
-    writeMessage(rewriteMessage(body));
+    onMessage(body);
+  }
+}
+
+function tryParseJson(body) {
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
   }
 }
 
 function rewriteMessage(body) {
-  let message;
-  try {
-    message = JSON.parse(body);
-  } catch {
+  const message = tryParseJson(body);
+  if (!message) {
     return body;
   }
 
@@ -77,8 +215,8 @@ function rewriteMessage(body) {
   return JSON.stringify(message);
 }
 
-function writeMessage(body) {
-  process.stdout.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+function frameMessage(body) {
+  return `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
 }
 
 if (require.main === module) {
