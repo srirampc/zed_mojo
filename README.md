@@ -133,6 +133,16 @@ The extension launches `mojo-lsp-server` through `bin/mojo-lsp-zed.js` to work a
 2. **Retries stale/empty completions during parsing:** `mojo-lsp-server` returns `-32801` (`"outdated request"`) or `items: []` if `textDocument/completion` arrives before a `didChange` parse finishes; the proxy holds and retries the request once `$/progress` ends (or after 200ms).
 3. **Normalizes `WorkspaceEdit` URIs:** `mojo-lsp-server` returns bare filesystem paths instead of `file://` URIs in `textDocument/rename` responses; the proxy converts them with `pathToFileURL` so Zed can deserialize the edits.
 
+### Future TODO
+Once editing, LSP, tasks, and formatting are solid, plan is to add CPU debugging
+using Zed's DAP extension API:
+1. Add `[debug_adapters.mojo-lldb]` and `[debug_locators.mojo]` to `extension.toml`, and add `debug_adapter_schemas/mojo-lldb.json` (adapted from `modular/vscode-mojo/package.json`).
+2. Implement `get_dap_binary`, `dap_request_kind`, `dap_config_to_scenario`, and `dap_locator_create_scenario` / `run_dap_locator` in `src/lib.rs`:
+   - Resolve `lldb-dap` from the active SDK (`<prefix>/bin/lldb-dap`) with `--repl-mode variable`.
+   - Set `MODULAR_HOME`, `MODULAR_MOJO_MAX_LLDB_PLUGIN_PATH` (`libMojoLLDB.so` / `.dylib`), and `MODULAR_MOJO_MAX_LLDB_VISUALIZERS_PATH`.
+   - Use a two-phase `DebugScenario` (`mojo build --no-optimization --debug-level full <file> -o <tmp>`) and inject LLDB `initCommands` (`?!plugin load '<path>'`) just like `modular/vscode-mojo/extension/debug/debug.ts`.
+
+
 ## License & Attribution
 
 - Base extension, managed LSP installer, and Node proxy: [`BenWibking/zed_mojo`](https://github.com/BenWibking/zed_mojo) (BSD-3-Clause; see `LICENSE`).
