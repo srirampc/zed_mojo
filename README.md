@@ -97,7 +97,7 @@ After installing or updating the dev extension, reload Zed with `zed: reload win
 
 If you use `pixi` without activating a shell globally, use `"command": "pixi"` with `"arguments": ["run", "mojo", "format", "-q", "-"]` (or point `"command"` to `.venv/bin/mojo`).
 
-## Local development
+## Development
 
 In Zed, run `zed: install dev extension` and select this repository. (On Windows with WSL, you can select the repo via `\\wsl.localhost\<Distro>\...`; if Cargo reports a file-locking error for incremental compilation over `\\wsl.localhost`, set `incremental = false` under `[build]` in your Windows `%USERPROFILE%\.cargo\config.toml`.)
 
@@ -124,6 +124,14 @@ which mojo-lsp-server
 ```
 
 Repeated `mojo-lsp-server failed: server shut down` messages mean the server process exited and Zed is still draining stale requests; reload the window (`zed: reload window`) to restart it.
+
+### Node LSP proxy (`bin/mojo-lsp-zed.js`)
+
+The extension launches `mojo-lsp-server` through `bin/mojo-lsp-zed.js` to work around three `mojo-lsp-server` protocol quirks in Zed:
+
+1. **Strips `notebookDocumentSync`:** Mojo 1.0.0+ advertises `notebookDocumentSync` in `initialize` capabilities, which Zed does not support.
+2. **Retries stale/empty completions during parsing:** `mojo-lsp-server` returns `-32801` (`"outdated request"`) or `items: []` if `textDocument/completion` arrives before a `didChange` parse finishes; the proxy holds and retries the request once `$/progress` ends (or after 200ms).
+3. **Normalizes `WorkspaceEdit` URIs:** `mojo-lsp-server` returns bare filesystem paths instead of `file://` URIs in `textDocument/rename` responses; the proxy converts them with `pathToFileURL` so Zed can deserialize the edits.
 
 ## License & Attribution
 

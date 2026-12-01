@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const { spawn } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
 
 const OUTDATED_REQUEST_ERROR = -32801;
 const REQUEST_CANCELLED_ERROR = -32800;
@@ -212,7 +213,43 @@ function rewriteMessage(body) {
     delete capabilities.notebookDocumentSync;
   }
 
+  const result = message?.result;
+  if (result && typeof result === "object") {
+    if (result.changes && typeof result.changes === "object" && !Array.isArray(result.changes)) {
+      const normalized = {};
+      for (const [key, edits] of Object.entries(result.changes)) {
+        normalized[toFileUri(key)] = edits;
+      }
+      result.changes = normalized;
+    }
+    if (Array.isArray(result.documentChanges)) {
+      for (const change of result.documentChanges) {
+        if (change && typeof change === "object") {
+          if (change.textDocument && typeof change.textDocument.uri === "string") {
+            change.textDocument.uri = toFileUri(change.textDocument.uri);
+          }
+          if (typeof change.uri === "string") {
+            change.uri = toFileUri(change.uri);
+          }
+          if (typeof change.oldUri === "string") {
+            change.oldUri = toFileUri(change.oldUri);
+          }
+          if (typeof change.newUri === "string") {
+            change.newUri = toFileUri(change.newUri);
+          }
+        }
+      }
+    }
+  }
+
   return JSON.stringify(message);
+}
+
+function toFileUri(value) {
+  if (typeof value !== "string" || !value.startsWith("/")) {
+    return value;
+  }
+  return pathToFileURL(value).href;
 }
 
 function frameMessage(body) {
